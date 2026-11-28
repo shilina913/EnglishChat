@@ -1,4 +1,4 @@
-import { scenarios } from './scenarios.mjs';
+import { scenarioCategories, scenarios } from './scenarios.mjs';
 
 const main = document.querySelector('main');
 const dialog = document.querySelector('dialog');
@@ -54,16 +54,35 @@ function ask(title, copy, confirm) {
 function home() {
   const hero = element('section', '', 'hero');
   hero.append(element('h1', '开口说英语'), element('p', '选一个生活情景，用语音或文字练一段英语对话。', 'muted'));
+  const categories = element('div', '', 'actions scenario-filters');
+  categories.setAttribute('role', 'group');
+  categories.setAttribute('aria-label', '情景分类');
   const grid = element('div', '', 'grid');
-  for (const scenario of scenarios) {
-    const card = element('article', '', 'card');
-    const icon = element('span', scenario.icon, 'icon');
-    icon.setAttribute('aria-hidden', 'true');
-    card.append(icon, element('h3', scenario.title), element('p', scenario.goal, 'muted'),
-      button('开始' + scenario.title, () => start(scenario)));
-    grid.append(card);
+  grid.id = 'scenario-list';
+
+  function selectCategory(categoryId) {
+    for (const control of categories.children) {
+      control.setAttribute('aria-pressed', String(control.dataset.category === categoryId));
+    }
+    const cards = scenarios.filter(scenario => scenario.category === categoryId).map(scenario => {
+      const card = element('article', '', 'card');
+      const icon = element('span', scenario.icon, 'icon');
+      icon.setAttribute('aria-hidden', 'true');
+      card.append(icon, element('h3', scenario.title), element('p', scenario.goal, 'muted'),
+        button('开始' + scenario.title, () => start(scenario)));
+      return card;
+    });
+    grid.replaceChildren(...cards);
   }
-  show('practice', hero, element('h2', '选择练习情景'), grid);
+
+  for (const category of scenarioCategories) {
+    const control = button(category.title, () => selectCategory(category.id));
+    control.dataset.category = category.id;
+    control.setAttribute('aria-controls', grid.id);
+    categories.append(control);
+  }
+  selectCategory(scenarioCategories[0].id);
+  show('practice', hero, element('h2', '选择练习情景'), categories, grid);
 }
 
 function speak(text, onError = () => {}) {

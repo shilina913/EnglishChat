@@ -43,3 +43,5 @@ dialog{max-width:min(92vw,480px);border:1px solid var(--line);border-radius:16px
 dialog::backdrop{background:#17282085}
 .history-row+.history-row{border-top:1px solid var(--line);margin-top:.8rem;padding-top:.8rem}
 @media(max-width:670px){.grid{grid-template-columns:1fr}.bar,main{width:calc(100% - 1.5rem)}nav button{padding:.45rem .55rem}}
+.scenario-filters{margin:.7rem 0 1rem}
+.scenario-filters button[aria-pressed="true"]{background:var(--green);color:white;border-color:var(--green)}
