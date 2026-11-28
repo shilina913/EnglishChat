@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f7f6f0">
+<title>开口 · 英语情景练习</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.mjs"></script>
+</head>
+<body>
+<header><div class="bar">
+  <a href="/" class="brand"><span aria-hidden="true">◔</span> 开口</a>
+  <nav aria-label="主导航"><button id="practice-nav" type="button">情景练习</button><button id="history-nav" type="button">练习记录</button></nav>
+</div></header>
+<main id="main" tabindex="-1"></main>
+<dialog id="dialog" aria-labelledby="dialog-title" aria-describedby="dialog-copy">
+  <form method="dialog">
+    <h2 id="dialog-title"></h2><p id="dialog-copy"></p>
+    <div class="actions"><button value="cancel" autofocus>取消</button><button id="confirm" class="primary" value="confirm">确认</button></div>
+  </form>
+</dialog>
+</body>
+</html>
