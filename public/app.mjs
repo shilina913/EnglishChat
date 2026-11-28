@@ -7,6 +7,16 @@ const historyNav = document.querySelector('#history-nav');
 const storageKey = 'english-practice-history-v1';
 const canRecord = Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
 const canSpeak = Boolean(window.speechSynthesis && window.SpeechSynthesisUtterance);
+const canContinue = canRecord && canSpeak && Boolean(window.AudioContext);
+const continuousTiming = {
+  sampleMs: 25,
+  speechLevel: 0.018,
+  speechMs: 200,
+  silenceMs: 1200,
+  waitingMs: 20000,
+  turnMs: 60000,
+  playbackMs: 30000,
+};
 let session;
 let historyView = false;
 let records = [];
@@ -85,13 +95,16 @@ function home() {
   show('practice', hero, element('h2', '选择练习情景'), categories, grid);
 }
 
-function speak(text, onError = () => {}) {
+function speak(text, onError = () => {}, onEnd) {
   if (!canSpeak) return;
   speechSynthesis.cancel();
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = 'en-US';
+  utterance.onend = onEnd ?? null;
   utterance.onerror = event => {
-    if (!['canceled', 'interrupted'].includes(event.error)) onError('语音播放暂不可用，可以继续阅读英文回复。');
+    if (onEnd || !['canceled', 'interrupted'].includes(event.error)) {
+      onError('语音播放暂不可用，可以继续阅读英文回复。');
+    }
   };
   speechSynthesis.speak(utterance);
 }
@@ -152,19 +165,24 @@ function practice() {
   const send = element('button', '发送', 'primary');
   send.type = 'submit';
   const mic = button('开始录音', () => record(current));
+  const continuous = button('开始连续对话', () => {
+    if (current.continuous) pauseContinuous(current, '连续对话已暂停。');
+    else startContinuous(current);
+  });
   const retry = button('重试', () => deliver(current, current.pending));
   const actions = element('div', '', 'actions');
-  actions.append(send, mic, retry);
+  actions.append(send, mic, continuous, retry);
   const status = element('p');
   status.id = 'status';
   status.setAttribute('role', 'status');
   const log = transcript(current, setStatus);
   log.setAttribute('role', 'log');
   form.append(label, input, actions, status);
+  if (!canContinue) form.append(element('small', '此浏览器无法使用连续对话，请使用可用的录音或文字方式。'));
   form.onsubmit = event => {
     event.preventDefault();
     const text = input.value.trim();
-    if (!text || current.busy || current.recording) return;
+    if (!text || current.busy || current.recording || current.continuous || current.consentPrompt) return;
     input.value = '';
     submitText(current, text);
   };
@@ -178,11 +196,17 @@ function practice() {
     feedback(turn) { log.lastElementChild.replaceWith(message(turn, scenario, setStatus)); },
     update() {
       const busy = Boolean(current.busy);
-      input.disabled = send.disabled = busy || Boolean(current.recording);
-      mic.disabled = !canRecord || (busy && !current.recording);
-      mic.textContent = current.recording ? '停止并发送' : '开始录音';
+      const active = Boolean(current.continuous);
+      const manualCapture = Boolean(current.recording && !active);
+      const prompting = Boolean(current.consentPrompt);
+      input.disabled = send.disabled = busy || manualCapture || active || prompting;
+      mic.disabled = !canRecord || active || prompting || (busy && !manualCapture);
+      mic.textContent = manualCapture ? '停止并发送' : '开始录音';
+      continuous.textContent = active ? '暂停连续对话' : '开始连续对话';
+      continuous.disabled = !active && (!canContinue || busy || manualCapture || prompting || Boolean(current.pending));
       retry.hidden = !current.pending;
-      retry.disabled = busy || Boolean(current.recording);
+      retry.disabled = busy || manualCapture || active || prompting;
+      for (const play of log.querySelectorAll('.assistant button')) play.disabled = active;
     },
   };
   current.ui.update();
@@ -216,86 +240,270 @@ async function deliver(current, pending) {
     const result = await api('reply', JSON.stringify({
       scenario: current.scenario.id, text: pending.turn.content, history: pending.history,
     }), 'application/json', request.signal);
-    if (session !== current) return;
+    if (session !== current || current.busy !== request) return;
     pending.turn.feedback = result.feedback;
     current.ui.feedback(pending.turn);
     const turn = { role: 'assistant', content: result.reply, translation: result.translation };
     current.turns.push(turn);
     current.ui.append(turn);
     current.pending = null;
-    current.ui.status('');
-    speak(turn.content, current.ui.status);
+    if (current.continuous) playContinuous(current, turn.content);
+    else {
+      current.ui.status('');
+      speak(turn.content, current.ui.status);
+    }
   } catch (error) {
-    if (session === current) {
-      current.ui.status(error instanceof TypeError ? '连接失败，请重试或结束练习。' : error.message);
+    if (session === current && current.busy === request) {
+      const notice = error instanceof TypeError ? '连接失败，请重试或结束练习。' : error.message;
+      if (current.continuous) pauseContinuous(current, '连续对话已暂停。' + notice);
+      else current.ui.status(notice);
     }
   } finally {
-    if (session === current) {
+    if (session === current && current.busy === request) {
       current.busy = null;
       current.ui.update();
     }
   }
 }
 
+async function microphoneConsent(current) {
+  if (current.consent) return true;
+  const prompt = {};
+  current.consentPrompt = prompt;
+  current.ui.update();
+  const accepted = await ask('使用麦克风练习',
+    '录音会临时用于转写和服务支持的语音反馈，应用处理后会丢弃原始录音。连续对话会在你说完后自动发送录音，并在回复播完后重新聆听。',
+    '继续并请求权限');
+  if (current.consentPrompt !== prompt) return false;
+  current.consentPrompt = null;
+  current.consent = accepted;
+  current.ui.update();
+  return accepted;
+}
+
+function releaseStream(stream) {
+  stream?.getTracks().forEach(track => track.stop());
+}
+
+function microphoneError(error) {
+  return error.name === 'NotAllowedError'
+    ? '麦克风权限未开启，可以改用文字练习。'
+    : '无法使用麦克风，请检查设备或改用文字。';
+}
+
+function captureTurn(current, stream, request, continuous) {
+  const recorder = new MediaRecorder(stream);
+  const capture = { stream, recorder, continuous, chunks: [] };
+  const active = () => session === current && current.recording === capture && current.busy === request;
+  recorder.ondataavailable = event => {
+    if (active() && event.data.size) capture.chunks.push(event.data);
+  };
+  recorder.onstop = () => {
+    if (!active()) return;
+    if (!capture.submitted) {
+      captureFailed();
+      return;
+    }
+    current.recording = null;
+    upload(current, new Blob(capture.chunks, { type: recorder.mimeType || capture.chunks[0]?.type }));
+  };
+  recorder.onerror = captureFailed;
+  function captureFailed() {
+    if (!active()) return;
+    interruptPractice(current, '录音中断，请重新开始录音或改用文字。');
+  }
+  recorder.start();
+  current.recording = capture;
+  return capture;
+}
+
+function stopCapture(current, capture, submit) {
+  clearTimeout(capture.timer);
+  clearInterval(capture.sampler);
+  capture.submitted = submit;
+  if (!submit) {
+    current.recording = null;
+    capture.chunks.length = 0;
+  }
+  if (capture.recorder.state !== 'inactive') capture.recorder.stop();
+  if (capture.continuous) capture.stream.getAudioTracks().forEach(track => { track.enabled = false; });
+  else releaseStream(capture.stream);
+}
+
 async function record(current) {
   if (current.recording) {
-    stopRecording(current.recording);
+    stopCapture(current, current.recording, true);
     return;
   }
-  if (!current.consent) {
-    current.consent = await ask('使用麦克风练习', '录音会临时发送给转写服务，也可用于服务支持的发音反馈。应用处理后会丢弃原始录音，只在已完成的练习中保存文字与反馈。', '继续并请求权限');
-    if (!current.consent || session !== current) return;
-  }
-  current.busy = new AbortController();
+  if (!await microphoneConsent(current) || session !== current || document.hidden || historyView) return;
+  const request = new AbortController();
+  current.busy = request;
   current.ui.status('正在请求麦克风权限…');
   current.ui.update();
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    if (session !== current) {
-      stream.getTracks().forEach(track => track.stop());
+    if (session !== current || current.busy !== request) {
+      releaseStream(stream);
       return;
     }
     if (canSpeak) speechSynthesis.cancel();
-    const recorder = new MediaRecorder(stream);
-    const chunks = [];
-    const capture = { stream, recorder, cancelled: false };
-    recorder.ondataavailable = event => {
-      if (event.data.size && !capture.cancelled) chunks.push(event.data);
-    };
-    recorder.onstop = () => {
-      if (capture.cancelled || session !== current) return;
-      current.recording = null;
-      const audio = new Blob(chunks, { type: recorder.mimeType || chunks[0]?.type });
-      upload(current, audio);
-    };
-    recorder.onerror = () => {
-      capture.cancelled = true;
-      stopRecording(capture);
-      current.recording = null;
-      current.busy = null;
-      current.ui.status('录音中断，请重新录制或改用文字。');
-      current.ui.update();
-    };
-    recorder.start();
-    current.recording = capture;
-    capture.timer = setTimeout(() => stopRecording(capture), 60000);
+    const capture = captureTurn(current, stream, request, false);
+    capture.timer = setTimeout(() => stopCapture(current, capture, true), continuousTiming.turnMs);
     current.ui.status('正在录音，最多 60 秒。');
     current.ui.update();
   } catch (error) {
-    stream?.getTracks().forEach(track => track.stop());
-    if (session !== current) return;
+    releaseStream(stream);
+    if (session !== current || current.busy !== request) return;
     current.busy = null;
-    current.ui.status(error.name === 'NotAllowedError'
-      ? '麦克风权限未开启，可以改用文字练习。' : '无法使用麦克风，请检查设备或改用文字。');
+    current.ui.status(microphoneError(error));
     current.ui.update();
   }
 }
 
-function stopRecording(capture) {
-  clearTimeout(capture.timer);
-  if (capture.recorder.state !== 'inactive') capture.recorder.stop();
-  capture.stream.getTracks().forEach(track => track.stop());
+function interruptPractice(current, notice) {
+  const continuous = current.continuous;
+  current.continuous = null;
+  if (current.consentPrompt) {
+    current.consentPrompt = null;
+    if (dialog.open) dialog.close('cancel');
+  }
+  current.busy?.abort();
+  current.busy = null;
+  if (current.recording) stopCapture(current, current.recording, false);
+  if (continuous) {
+    clearTimeout(continuous.timer);
+    continuous.cancelAudioWait?.();
+    releaseStream(continuous.stream);
+    continuous.context.close().catch(() => {});
+  }
+  if (canSpeak) speechSynthesis.cancel();
+  if (notice) current.ui.status(notice);
+  current.ui.update();
+}
+
+function pauseContinuous(current, notice) {
+  if (current.continuous) interruptPractice(current, notice);
+}
+
+async function startContinuous(current) {
+  if (!canContinue || current.continuous || current.busy || current.pending || document.hidden) return;
+  let context;
+  try {
+    context = new AudioContext();
+  } catch {
+    current.ui.status('无法启动连续对话，请使用手动录音或文字。');
+    return;
+  }
+  const run = { context };
+  current.continuous = run;
+  const active = () => session === current && current.continuous === run;
+  // Resume from the button gesture, including on browsers that restrict autoplay.
+  const resumed = context.resume().then(() => true, () => false);
+  speechSynthesis.cancel();
+  current.ui.update();
+  current.ui.status('正在准备连续对话…');
+  if (!await microphoneConsent(current) || !active()) {
+    if (active()) pauseContinuous(current, '连续对话已暂停。');
+    return;
+  }
+  current.ui.status('正在请求麦克风权限…');
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
+    if (!active()) {
+      releaseStream(stream);
+      return;
+    }
+    run.stream = stream;
+    for (const track of stream.getAudioTracks()) {
+      track.enabled = false;
+      track.addEventListener('ended', () => {
+        if (active()) pauseContinuous(current, '麦克风已断开，连续对话已暂停。');
+      });
+    }
+  } catch (error) {
+    if (active()) pauseContinuous(current, microphoneError(error));
+    return;
+  }
+  const audioReady = await Promise.race([resumed, new Promise(resolve => {
+    run.timer = setTimeout(() => resolve(false), 3000);
+    run.cancelAudioWait = () => resolve(false);
+  })]);
+  if (!active()) return;
+  clearTimeout(run.timer);
+  run.cancelAudioWait = null;
+  if (!audioReady) {
+    pauseContinuous(current, '无法启动连续对话，请使用手动录音或文字。');
+    return;
+  }
+  try {
+    run.analyser = context.createAnalyser();
+    context.createMediaStreamSource(run.stream).connect(run.analyser);
+    listenContinuous(current, run);
+  } catch {
+    pauseContinuous(current, '无法启动连续对话，请使用手动录音或文字。');
+  }
+}
+
+function listenContinuous(current, run) {
+  const request = new AbortController();
+  current.busy = request;
+  run.stream.getAudioTracks().forEach(track => { track.enabled = true; });
+  const capture = captureTurn(current, run.stream, request, true);
+  const samples = new Float32Array(run.analyser.fftSize);
+  const started = performance.now();
+  let loudSince = null;
+  let lastLoud = null;
+  let heardSpeech = false;
+  current.ui.status('请说话…');
+  current.ui.update();
+  capture.sampler = setInterval(() => {
+    const now = performance.now();
+    run.analyser.getFloatTimeDomainData(samples);
+    const meanSquare = samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length;
+    if (Math.sqrt(meanSquare) >= continuousTiming.speechLevel) {
+      loudSince ??= now;
+      lastLoud = now;
+      if (!heardSpeech && now - loudSince >= continuousTiming.speechMs) {
+        heardSpeech = true;
+        current.ui.status('正在聆听…');
+      }
+    } else {
+      loudSince = null;
+    }
+    if (heardSpeech && (now - lastLoud >= continuousTiming.silenceMs || now - started >= continuousTiming.turnMs)) {
+      stopCapture(current, capture, true);
+    } else if (!heardSpeech && now - started >= continuousTiming.waitingMs) {
+      pauseContinuous(current, '暂未听到说话，连续对话已暂停。');
+    }
+  }, continuousTiming.sampleMs);
+}
+
+function playContinuous(current, text) {
+  const run = current.continuous;
+  const playback = {};
+  run.playback = playback;
+  const active = () => session === current && current.continuous === run && run.playback === playback;
+  const failed = message => {
+    if (session === current && current.continuous === run) pauseContinuous(current, '连续对话已暂停。' + message);
+  };
+  current.ui.status('正在播放英语回复…');
+  current.ui.update();
+  run.timer = setTimeout(() => {
+    if (active()) failed('语音播放超时，请阅读回复后重新开始。');
+  }, continuousTiming.playbackMs);
+  speak(text, message => {
+    if (active()) failed(message);
+  }, () => {
+    if (!active()) return;
+    run.playback = null;
+    clearTimeout(run.timer);
+    try {
+      listenContinuous(current, run);
+    } catch {
+      failed('无法继续录音，请检查麦克风。');
+    }
+  });
 }
 
 async function upload(current, audio) {
@@ -305,15 +513,19 @@ async function upload(current, audio) {
   try {
     if (!audio.size) throw new Error('这段录音没有内容，请重新录制或改用文字。');
     const result = await api('transcribe', audio, audio.type, request.signal);
-    if (session === current) {
+    if (session === current && current.busy === request) {
       current.busy = null;
       submitText(current, result.text);
     }
   } catch (error) {
-    if (session === current) {
-      current.busy = null;
-      current.ui.status(error instanceof TypeError ? '转写连接失败，请重新录制或改用文字。' : error.message);
-      current.ui.update();
+    if (session === current && current.busy === request) {
+      const notice = error instanceof TypeError ? '转写连接失败，请重新录制或改用文字。' : error.message;
+      if (current.continuous) pauseContinuous(current, '连续对话已暂停。' + notice);
+      else {
+        current.busy = null;
+        current.ui.status(notice);
+        current.ui.update();
+      }
     }
   }
 }
@@ -337,12 +549,7 @@ function duration(seconds) {
 function finish() {
   const current = session;
   session = null;
-  current.busy?.abort();
-  if (current.recording) {
-    current.recording.cancelled = true;
-    stopRecording(current.recording);
-  }
-  if (canSpeak) speechSynthesis.cancel();
+  interruptPractice(current);
   const date = Date.now();
   const attempts = current.turns.filter(turn => turn.role === 'user');
   const feedbackCount = attempts.filter(turn => turn.feedback).length;
@@ -412,6 +619,16 @@ practiceNav.onclick = () => {
   } else home();
 };
 historyNav.onclick = () => {
-  if (!historyView) history();
+  if (historyView || dialog.open) return;
+  if (session) interruptPractice(session, session.continuous ? '连续对话已暂停。' : '');
+  history();
 };
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && session) {
+    interruptPractice(session, session.continuous ? '页面已切到后台，连续对话已暂停。' : '');
+  }
+});
+window.addEventListener('pagehide', () => {
+  if (session) interruptPractice(session);
+});
 home();
